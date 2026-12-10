@@ -122,10 +122,8 @@ export function Sidebar({
 
   return (
     <div
-      className={cn(
-        "h-full border-r border-border bg-background flex flex-col overflow-hidden shrink-0",
-        `w-[${width}px] flex-[0_0_${width}px]`
-      )}
+      className="h-full border-r border-border bg-background flex flex-col overflow-hidden shrink-0"
+      style={{ width: `${width}%`, flex: `0 0 ${width}%` }}
     >
       <div className="p-3 border-b border-border flex items-center gap-2">
         <h2 className="text-sm font-semibold">Chapters</h2>

@@ -43,7 +43,7 @@ function App() {
   const [selectedChapter, setSelectedChapter] = useState<string | null>(null);
   const [chapterText, setChapterText] = useState("");
   const saveTimeout = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const [sidebarWidth, setSidebarWidth] = useState(280);
+  const [sidebarWidth, setSidebarWidth] = useState(25);
   const [isResizing, setIsResizing] = useState(false);
   const [recentProjects, setRecentProjects] = useState<string[]>([]);
   const [currentProject, setCurrentProject] = useState<string | null>(null);
@@ -184,7 +184,7 @@ function App() {
         onMouseMove={(e) => {
           if (!isResizing) return;
           setSidebarWidth((prev) =>
-            Math.min(Math.max(prev + e.movementX, 200), 500)
+            Math.min(Math.max(prev + e.movementX / window.innerWidth * 100, 15), 45)
           );
         }}
         onMouseUp={() => setIsResizing(false)}

@@ -182,6 +182,30 @@ fn set_project(path: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn create_project(dest: String, files: Vec<(String, String)>) -> Result<(), String> {
+    if dest.trim().is_empty() {
+        return Err("Project path is empty".to_string());
+    }
+    let dir = PathBuf::from(&dest);
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    for (rel_path, content) in files {
+        if Path::new(&rel_path)
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err("Invalid file path".to_string());
+        }
+        let full = dir.join(&rel_path);
+        if let Some(parent) = full.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        fs::write(&full, content).map_err(|e| e.to_string())?;
+    }
+    set_current_project(&dest)?;
+    Ok(())
+}
+
+#[tauri::command]
 fn get_current_project_cmd() -> Result<String, String> {
     get_current_project()
 }
@@ -200,6 +224,7 @@ pub fn run() {
             read_chapter,
             write_chapter,
             set_project,
+            create_project,
             get_current_project_cmd,
             get_recent_projects
         ])

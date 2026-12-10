@@ -1,14 +1,13 @@
 import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
-import { ChevronDown, ChevronRight, Save, Upload } from "lucide-react";
+import { ChevronDown, ChevronRight, FilePlus2, FolderOpen } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import {
   Sidebar,
   SidebarContent,
-  SidebarFooter,
   SidebarHeader,
   SidebarInset,
   SidebarMenu,
@@ -80,7 +79,7 @@ function TreeItemNode({
               <ChevronRight className="w-3 h-3" />
             )}
           </span>
-          {item.name}
+          <span className="min-w-0 truncate">{item.name}</span>
         </SidebarMenuButton>
         {isFolderExpanded && item.children && (
           <SidebarMenuSub>
@@ -106,9 +105,9 @@ function TreeItemNode({
         onClick={() => onSelectChapter(item.path)}
         className="flex items-center gap-2 text-sm px-2"
       >
-        {item.name}
+        <span className="min-w-0 truncate">{item.name}</span>
         {ext && (
-          <Badge variant="secondary" className="ml-auto text-[10px] uppercase tracking-wider px-1.5 py-0.5">
+          <Badge variant="secondary" className="ml-auto shrink-0 text-[10px] uppercase tracking-wider px-1.5 py-0.5">
             {ext}
           </Badge>
         )}
@@ -128,6 +127,8 @@ function App() {
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [sidebarWidthPercent, setSidebarWidthPercent] = useState(28); // 28%
   const [isResizing, setIsResizing] = useState(false);
+  const [recentHeightPercent, setRecentHeightPercent] = useState(32);
+  const [isResizingRecent, setIsResizingRecent] = useState(false);
 
   const onToggleFolder = (path: string) => {
     setExpanded((prev) => {
@@ -219,8 +220,21 @@ function App() {
     }
   };
 
+  const flushPendingSave = async () => {
+    if (!selectedChapter) return;
+    if (saveTimeout.current) {
+      clearTimeout(saveTimeout.current);
+      saveTimeout.current = null;
+    }
+    await safeInvoke<void>("write_chapter", {
+      path: selectedChapter,
+      content: chapterText,
+    });
+  };
+
   const handleSetProject = async (path: string) => {
     try {
+      await flushPendingSave();
       await safeInvoke<void>("set_project", { path });
       await reloadProject();
     } catch (err) {
@@ -234,7 +248,7 @@ function App() {
     }
   };
 
-  const handleImportFolder = async () => {
+  const handleOpenFolder = async () => {
     if (!isTauri) {
       setErrorState(new Error("Tauri is not available. Run with `tauri dev`."));
       return;
@@ -248,8 +262,29 @@ function App() {
     }
   };
 
-  const handleExportFolder = async () => {
-    setError(null);
+  const handleNewProject = async () => {
+    if (!isTauri) {
+      setErrorState(new Error("Tauri is not available. Run with `tauri dev`."));
+      return;
+    }
+    try {
+      await flushPendingSave();
+      const selected = await open({ directory: true });
+      if (!selected || typeof selected !== "string" || selected.length === 0) return;
+      await safeInvoke<void>("create_project", {
+        dest: selected,
+        files: [["chapter-1.txt", ""]],
+      });
+      setTree([{ name: "chapter-1.txt", path: "chapter-1.txt", kind: "file" }]);
+      setSelectedChapter("chapter-1.txt");
+      setChapterText("");
+      setExpanded(new Set());
+      setCurrentProject(selected);
+      setRecentProjects(await safeInvoke<string[]>("get_recent_projects"));
+      setError(null);
+    } catch (err) {
+      setErrorState(err);
+    }
   };
 
   return (
@@ -263,16 +298,48 @@ function App() {
       <div
         className="flex h-screen w-full"
         onMouseMove={(e) => {
-          if (!isResizing) return;
-          const newPercent = (e.clientX / window.innerWidth) * 100;
-          setSidebarWidthPercent(Math.min(Math.max(newPercent, 15), 45));
+          if (isResizing) {
+            const newPercent = (e.clientX / window.innerWidth) * 100;
+            setSidebarWidthPercent(Math.min(Math.max(newPercent, 15), 45));
+          }
+          if (isResizingRecent) {
+            const newPercent =
+              ((window.innerHeight - e.clientY) / window.innerHeight) * 100;
+            setRecentHeightPercent(Math.min(Math.max(newPercent, 18), 65));
+          }
         }}
-        onMouseUp={() => setIsResizing(false)}
-        onMouseLeave={() => setIsResizing(false)}
+        onMouseUp={() => {
+          setIsResizing(false);
+          setIsResizingRecent(false);
+        }}
+        onMouseLeave={() => {
+          setIsResizing(false);
+          setIsResizingRecent(false);
+        }}
       >
         <Sidebar collapsible="none" className="shrink-0 border-r border-sidebar-border">
-          <SidebarHeader className="px-2 flex items-center gap-2 shrink-0">
-            <span className="font-semibold text-sidebar-foreground">Chapters</span>
+          <SidebarHeader className="flex-row items-center gap-1 px-3 shrink-0">
+            <span className="mr-auto font-semibold text-sidebar-foreground">Chapters</span>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              onClick={handleOpenFolder}
+              className="h-8 w-8 hover:bg-sidebar-accent hover:text-sidebar-accent-foreground"
+              title="Open Folder"
+            >
+              <FolderOpen className="w-4 h-4" />
+            </Button>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              onClick={handleNewProject}
+              className="h-8 w-8 hover:bg-sidebar-accent hover:text-sidebar-accent-foreground"
+              title="New Project"
+            >
+              <FilePlus2 className="w-4 h-4" />
+            </Button>
           </SidebarHeader>
 
           <SidebarContent className="flex-1 min-h-0 shrink-0">
@@ -291,59 +358,51 @@ function App() {
             </ScrollArea>
           </SidebarContent>
 
-          <SidebarFooter className="p-3 shrink-0">
-            <div className="flex gap-1">
-              <Button
-                type="button"
-                variant="default"
-                size="sm"
-                onClick={handleImportFolder}
-                className="flex-1 text-xs"
-                title="Import all files from a folder into this project"
+          {recentProjects.length > 0 && (
+            <>
+              {/* Drag to resize the Recent Projects pane */}
+              <div
+                className="h-1 shrink-0 cursor-ns-resize bg-border hover:bg-primary/50"
+                onMouseDown={(e) => {
+                  e.preventDefault();
+                  setIsResizingRecent(true);
+                }}
+                title="Drag to resize Recent Projects"
+              />
+              <div
+                className="flex min-h-0 shrink-0 flex-col"
+                style={{ height: `${recentHeightPercent}%` }}
               >
-                <Upload className="w-3 h-3 mr-1" /> Import
-              </Button>
-              <Button
-                type="button"
-                variant="default"
-                size="sm"
-                onClick={handleExportFolder}
-                className="flex-1 text-xs"
-                title="Files are saved directly to the project folder by autosave"
-              >
-                <Save className="w-3 h-3 mr-1" /> Export
-              </Button>
-            </div>
-            {recentProjects.length > 0 && (
-              <div className="mt-3">
-                <h3 className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground mb-2">
+                <h3 className="px-3 pt-3 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
                   Recent projects
                 </h3>
-                <div className="space-y-1">
-                  {recentProjects.map((project) => {
-                    const isCurrent = currentProject === project;
-                    return (
-                      <Button
-                        type="button"
-                        key={project}
-                        variant={isCurrent ? "default" : "outline"}
-                        size="sm"
-                        onClick={() => handleSetProject(project)}
-                        className={cn(
-                          "w-full justify-start text-xs px-2 truncate",
-                          isCurrent
-                            ? "bg-primary text-primary-foreground"
-                            : "hover:bg-accent hover:text-accent-foreground"
-                        )}
-                      >
-                        {project}
-                      </Button>
-                    );
-                  })}
-                </div>
+                <ScrollArea className="min-h-0 flex-1 px-3 pb-3">
+                  <div className="space-y-1 pt-2">
+                    {recentProjects.map((project) => {
+                      const isCurrent = currentProject === project;
+                      return (
+                        <Button
+                          type="button"
+                          key={project}
+                          variant={isCurrent ? "default" : "outline"}
+                          size="sm"
+                          onClick={() => handleSetProject(project)}
+                          className={cn(
+                            "w-full justify-start text-xs px-2 truncate",
+                            isCurrent
+                              ? "bg-primary text-primary-foreground"
+                              : "hover:bg-sidebar-accent hover:text-sidebar-accent-foreground"
+                          )}
+                        >
+                          <span className="min-w-0 truncate">{project}</span>
+                        </Button>
+                      );
+                    })}
+                  </div>
+                </ScrollArea>
               </div>
-            )}
-          </SidebarFooter>
+            </>
+          )}
         </Sidebar>
 
         {/* Resize handle */}

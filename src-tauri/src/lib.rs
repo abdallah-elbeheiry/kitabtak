@@ -181,22 +181,15 @@ fn write_chapter(
     content: String,
     state: tauri::State<'_, AppState>,
 ) -> Result<(), String> {
-    let persist = {
+    {
         let mut project = state.project.lock().map_err(|e| e.to_string())?;
         if let Some(entry) = project.files.iter_mut().find(|(p, _)| p == &path) {
             entry.1 = content;
         } else {
             project.files.push((path, content));
         }
-        project
-            .path
-            .clone()
-            .map(|dest| (dest, project.files.clone()))
-    };
-    if let Some((dest, files)) = persist {
-        write_kitab_zip(&dest, &files)?;
     }
-    Ok(())
+    persist_project_zip(&state)
 }
 
 #[tauri::command]
@@ -247,6 +240,74 @@ fn open_kitab(
     }
     set_current_project(&path)?;
     Ok(result)
+}
+
+fn persist_project_zip(state: &AppState) -> Result<(), String> {
+    let snapshot = {
+        let project = state.project.lock().map_err(|e| e.to_string())?;
+        project
+            .path
+            .clone()
+            .map(|dest| (dest, project.files.clone()))
+    };
+    if let Some((dest, files)) = snapshot {
+        write_kitab_zip(&dest, &files)?;
+    }
+    Ok(())
+}
+
+fn validate_rel_path(path: &str) -> Result<(), String> {
+    let p = Path::new(path);
+    if path.trim().is_empty()
+        || p.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+            )
+        })
+    {
+        return Err("Invalid file path".to_string());
+    }
+    Ok(())
+}
+
+fn rename_in_files(
+    files: &mut Vec<(String, String)>,
+    old_path: &str,
+    new_path: &str,
+) -> Result<(), String> {
+    validate_rel_path(old_path)?;
+    validate_rel_path(new_path)?;
+    if files.iter().any(|(p, _)| p == new_path) {
+        return Err("A file with that name already exists".to_string());
+    }
+    let entry = files
+        .iter_mut()
+        .find(|(p, _)| p == old_path)
+        .ok_or_else(|| "File not found".to_string())?;
+    entry.0 = new_path.to_string();
+    Ok(())
+}
+
+fn create_in_files(files: &mut Vec<(String, String)>, path: &str) -> Result<(), String> {
+    validate_rel_path(path)?;
+    if files.iter().any(|(p, _)| p == path) {
+        return Err("A file with that name already exists".to_string());
+    }
+    files.push((path.to_string(), String::new()));
+    Ok(())
+}
+
+fn delete_from_files(files: &mut Vec<(String, String)>, path: &str) -> Result<(), String> {
+    validate_rel_path(path)?;
+    let idx = files
+        .iter()
+        .position(|(p, _)| p == path)
+        .ok_or_else(|| "File not found".to_string())?;
+    files.remove(idx);
+    Ok(())
 }
 
 fn write_kitab_zip(dest: &Path, files: &[(String, String)]) -> Result<(), String> {
@@ -306,6 +367,37 @@ fn save_kitab(path: String, state: tauri::State<'_, AppState>) -> Result<(), Str
     }
     set_current_project(&dest.to_string_lossy())?;
     Ok(())
+}
+
+#[tauri::command]
+fn rename_file(
+    old_path: String,
+    new_path: String,
+    state: tauri::State<'_, AppState>,
+) -> Result<(), String> {
+    {
+        let mut project = state.project.lock().map_err(|e| e.to_string())?;
+        rename_in_files(&mut project.files, &old_path, &new_path)?;
+    }
+    persist_project_zip(&state)
+}
+
+#[tauri::command]
+fn delete_file(path: String, state: tauri::State<'_, AppState>) -> Result<(), String> {
+    {
+        let mut project = state.project.lock().map_err(|e| e.to_string())?;
+        delete_from_files(&mut project.files, &path)?;
+    }
+    persist_project_zip(&state)
+}
+
+#[tauri::command]
+fn create_file(path: String, state: tauri::State<'_, AppState>) -> Result<(), String> {
+    {
+        let mut project = state.project.lock().map_err(|e| e.to_string())?;
+        create_in_files(&mut project.files, &path)?;
+    }
+    persist_project_zip(&state)
 }
 
 #[cfg(test)]
@@ -368,6 +460,29 @@ mod tests {
         assert_eq!(deep.len(), 1);
         assert_eq!(deep[0].path, "notes/deep/c.txt");
     }
+
+    #[test]
+    fn file_operations_on_memory_files() {
+        let mut files = vec![
+            ("chapter-1.txt".to_string(), "one".to_string()),
+            ("chapter-2.txt".to_string(), "two".to_string()),
+        ];
+        rename_in_files(&mut files, "chapter-1.txt", "intro.txt").expect("rename");
+        assert_eq!(files[0].0, "intro.txt");
+        assert_eq!(files[0].1, "one");
+        assert!(rename_in_files(&mut files, "intro.txt", "chapter-2.txt").is_err());
+        assert!(rename_in_files(&mut files, "missing.txt", "x.txt").is_err());
+
+        create_in_files(&mut files, "notes/new.txt").expect("create");
+        assert_eq!(files[2].0, "notes/new.txt");
+        assert_eq!(files[2].1, "");
+        assert!(create_in_files(&mut files, "notes/new.txt").is_err());
+        assert!(create_in_files(&mut files, "../evil.txt").is_err());
+
+        delete_from_files(&mut files, "chapter-2.txt").expect("delete");
+        assert_eq!(files.len(), 2);
+        assert!(delete_from_files(&mut files, "chapter-2.txt").is_err());
+    }
 }
 
 #[tauri::command]
@@ -393,6 +508,9 @@ pub fn run() {
             create_kitab,
             open_kitab,
             save_kitab,
+            rename_file,
+            delete_file,
+            create_file,
             get_current_project_cmd,
             get_recent_projects
         ])

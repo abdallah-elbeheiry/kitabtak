@@ -1,9 +1,39 @@
 import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
-import { ChevronDown, ChevronRight, FilePlus2, FolderOpen, Save } from "lucide-react";
+import { ChevronDown, ChevronRight, FilePlus2, FolderOpen, Menu, Pencil, Save, Trash2 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
+import {
+  ContextMenu,
+  ContextMenuContent,
+  ContextMenuItem,
+  ContextMenuTrigger,
+} from "@/components/ui/context-menu";
+import {
+  Dialog,
+  DialogContent,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
+import { Input } from "@/components/ui/input";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import {
   Sidebar,
@@ -15,6 +45,7 @@ import {
   SidebarMenuItem,
   SidebarMenuSub,
   SidebarProvider,
+  SidebarTrigger,
 } from "@/components/ui/sidebar";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Textarea } from "@/components/ui/textarea";
@@ -42,6 +73,10 @@ type KitabFile = {
   path: string;
   content: string;
 };
+
+type FileDialogState =
+  | { mode: "rename"; path: string; value: string }
+  | { mode: "create"; parent: string; value: string };
 
 function buildTreeFromPaths(paths: string[]): TreeItem[] {
   const root: TreeItem[] = [];
@@ -76,6 +111,11 @@ function buildTreeFromPaths(paths: string[]): TreeItem[] {
   return root;
 }
 
+function parentPathOf(path: string): string {
+  const idx = path.lastIndexOf("/");
+  return idx >= 0 ? path.slice(0, idx) : "";
+}
+
 function findFirstFile(items: TreeItem[]): string | null {
   for (const item of items) {
     if (item.kind === "file") return item.path;
@@ -92,11 +132,13 @@ function TreeItemNode({
   expanded,
   onToggleFolder,
   onSelectChapter,
+  onContextTarget,
 }: {
   item: TreeItem;
   expanded: Set<string>;
   onToggleFolder: (path: string) => void;
   onSelectChapter: (path: string) => void;
+  onContextTarget: (target: { path: string; kind: "file" | "folder" }) => void;
 }) {
   const isFolderExpanded = item.kind === "folder" ? expanded.has(item.path) : false;
   const ext = item.kind === "file" ? item.name.split(".").pop() : undefined;
@@ -108,6 +150,7 @@ function TreeItemNode({
           type="button"
           variant="outline"
           onClick={() => onToggleFolder(item.path)}
+          onContextMenu={() => onContextTarget({ path: item.path, kind: item.kind })}
           className="flex items-center gap-1 text-xs font-semibold uppercase tracking-wider text-sidebar-foreground"
         >
           <span className="shrink-0">
@@ -128,6 +171,7 @@ function TreeItemNode({
                 expanded={expanded}
                 onToggleFolder={onToggleFolder}
                 onSelectChapter={onSelectChapter}
+                onContextTarget={onContextTarget}
               />
             ))}
           </SidebarMenuSub>
@@ -141,6 +185,7 @@ function TreeItemNode({
         type="button"
         variant="outline"
         onClick={() => onSelectChapter(item.path)}
+        onContextMenu={() => onContextTarget({ path: item.path, kind: item.kind })}
         className="flex items-center gap-2 text-sm px-2"
       >
         <span className="min-w-0 truncate">{item.name}</span>
@@ -167,6 +212,36 @@ function App() {
   const [isResizing, setIsResizing] = useState(false);
   const [recentHeightPercent, setRecentHeightPercent] = useState(32);
   const [isResizingRecent, setIsResizingRecent] = useState(false);
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [windowWidth, setWindowWidth] = useState(() => window.innerWidth);
+
+  useEffect(() => {
+    const onResize = () => setWindowWidth(window.innerWidth);
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
+
+  const sidebarPx = (sidebarWidthPercent / 100) * windowWidth;
+  const useBurgerMenu = sidebarOpen && sidebarPx < 180;
+  const showProjectName =
+    sidebarPx >= 230 || (useBurgerMenu && sidebarPx >= 150);
+  const currentFileName = currentProject
+    ?.split(/[\\/]/)
+    .filter(Boolean)
+    .pop();
+  const projectDisplayName = currentFileName
+    ? currentFileName.replace(/\.kitab$/i, "") || currentFileName
+    : selectedChapter
+      ? "Untitled"
+      : "Chapters";
+  const [contextTarget, setContextTarget] = useState<{
+    path: string;
+    kind: "file" | "folder";
+  } | null>(null);
+  const [contextMenuOpen, setContextMenuOpen] = useState(false);
+  const [fileDialog, setFileDialog] = useState<FileDialogState | null>(null);
+  const [fileDialogError, setFileDialogError] = useState<string | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
 
   const onToggleFolder = (path: string) => {
     setExpanded((prev) => {
@@ -339,8 +414,101 @@ function App() {
     }
   };
 
+  const refreshTree = async () => {
+    const json = await safeInvoke<string>("list_chapters");
+    const parsed: TreeItem[] = JSON.parse(json);
+    setTree(parsed);
+    return parsed;
+  };
+
+  const openNewFileDialog = (parent: string) => {
+    setFileDialogError(null);
+    setFileDialog({ mode: "create", parent, value: "" });
+  };
+
+  const openRenameDialog = (path: string) => {
+    setFileDialogError(null);
+    setFileDialog({
+      mode: "rename",
+      path,
+      value: path.split("/").pop() ?? path,
+    });
+  };
+
+  const submitFileDialog = async () => {
+    if (!fileDialog) return;
+    const name = fileDialog.value.trim();
+    if (
+      !name ||
+      name.includes("/") ||
+      name.includes("\\") ||
+      name === "." ||
+      name === ".."
+    ) {
+      setFileDialogError("Enter a valid file name without slashes.");
+      return;
+    }
+    try {
+      if (fileDialog.mode === "rename") {
+        if (selectedChapter === fileDialog.path) await flushPendingSave();
+        const parent = parentPathOf(fileDialog.path);
+        const newPath = parent ? `${parent}/${name}` : name;
+        if (newPath === fileDialog.path) {
+          setFileDialog(null);
+          return;
+        }
+        await safeInvoke<void>("rename_file", {
+          oldPath: fileDialog.path,
+          newPath,
+        });
+        await refreshTree();
+        if (selectedChapter === fileDialog.path) setSelectedChapter(newPath);
+      } else {
+        const newPath = fileDialog.parent
+          ? `${fileDialog.parent}/${name}`
+          : name;
+        await safeInvoke<void>("create_file", { path: newPath });
+        await refreshTree();
+        if (fileDialog.parent) {
+          const parent = fileDialog.parent;
+          setExpanded((prev) => new Set(prev).add(parent));
+        }
+        setSelectedChapter(newPath);
+        setChapterText("");
+      }
+      setFileDialog(null);
+      setFileDialogError(null);
+      setError(null);
+    } catch (err) {
+      setFileDialogError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const confirmDeleteFile = async () => {
+    if (!deleteTarget) return;
+    const target = deleteTarget;
+    try {
+      await safeInvoke<void>("delete_file", { path: target });
+      const parsed = await refreshTree();
+      if (selectedChapter === target) {
+        const first = findFirstFile(parsed);
+        setSelectedChapter(first);
+        setChapterText(
+          first ? await safeInvoke<string>("read_chapter", { path: first }) : ""
+        );
+      }
+      setDeleteTarget(null);
+    } catch (err) {
+      setErrorState(err);
+      setDeleteTarget(null);
+    }
+  };
+
   return (
+    <>
     <SidebarProvider
+      open={sidebarOpen}
+      onOpenChange={setSidebarOpen}
       style={
         {
           "--sidebar-width": `${sidebarWidthPercent}%`,
@@ -369,63 +537,172 @@ function App() {
           setIsResizingRecent(false);
         }}
       >
-        <Sidebar collapsible="none" className="shrink-0 border-r border-sidebar-border">
-          <SidebarHeader className="flex-row items-center gap-1 px-3 shrink-0">
-            <span className="mr-auto font-semibold text-sidebar-foreground">Chapters</span>
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon"
-              onClick={handleOpenProject}
+        {/* Definite-width wrapper: a percentage --sidebar-width cannot resolve
+            against shadcn's shrink-to-fit gap element (it collapses to 0). */}
+        <div
+          className={cn(
+            sidebarOpen ? "w-[var(--sidebar-width)]" : "w-12",
+            "shrink-0 max-md:w-0 [&>div>div:first-child]:w-full! [&>div>div:first-child]:transition-none",
+            !isResizing && "transition-[width] duration-200"
+          )}
+        >
+        <Sidebar
+          collapsible="icon"
+          className={cn(
+            "shrink-0 overflow-hidden border-r border-sidebar-border",
+            isResizing && "transition-none"
+          )}
+        >
+          <SidebarHeader className="flex-row flex-wrap items-center gap-1 px-3 shrink-0 group-data-[collapsible=icon]:flex-col">
+            {showProjectName && (
+              <span
+                className="mr-auto min-w-0 flex-1 truncate font-semibold text-sidebar-foreground group-data-[collapsible=icon]:hidden"
+                title={projectDisplayName}
+              >
+                {projectDisplayName}
+              </span>
+            )}
+            <SidebarTrigger
               className="h-8 w-8 hover:bg-sidebar-accent hover:text-sidebar-accent-foreground"
-              title="Open Project"
-            >
-              <FolderOpen className="w-4 h-4" />
-            </Button>
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon"
-              onClick={handleNewProject}
-              className="h-8 w-8 hover:bg-sidebar-accent hover:text-sidebar-accent-foreground"
-              title="New Project"
-            >
-              <FilePlus2 className="w-4 h-4" />
-            </Button>
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon"
-              onClick={handleSaveProject}
-              disabled={!selectedChapter}
-              className="h-8 w-8 hover:bg-sidebar-accent hover:text-sidebar-accent-foreground"
-              title={currentProject ? "Save Project" : "Save Project As…"}
-            >
-              <Save className="w-4 h-4" />
-            </Button>
+              title="Toggle Sidebar"
+            />
+            {useBurgerMenu ? (
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon"
+                    className="h-8 w-8 hover:bg-sidebar-accent hover:text-sidebar-accent-foreground"
+                    title="More actions"
+                  >
+                    <Menu className="w-4 h-4" />
+                  </Button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end">
+                  <DropdownMenuItem
+                    onSelect={() => void handleOpenProject()}
+                  >
+                    <FolderOpen className="mr-2 h-4 w-4" />
+                    Open Project
+                  </DropdownMenuItem>
+                  <DropdownMenuItem onSelect={() => void handleNewProject()}>
+                    <FilePlus2 className="mr-2 h-4 w-4" />
+                    New Project
+                  </DropdownMenuItem>
+                  <DropdownMenuItem
+                    disabled={!selectedChapter}
+                    onSelect={() => void handleSaveProject()}
+                  >
+                    <Save className="mr-2 h-4 w-4" />
+                    Save Project
+                  </DropdownMenuItem>
+                </DropdownMenuContent>
+              </DropdownMenu>
+            ) : (
+              <>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon"
+                  onClick={handleOpenProject}
+                  className="h-8 w-8 hover:bg-sidebar-accent hover:text-sidebar-accent-foreground"
+                  title="Open Project"
+                >
+                  <FolderOpen className="w-4 h-4" />
+                </Button>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon"
+                  onClick={handleNewProject}
+                  className="h-8 w-8 hover:bg-sidebar-accent hover:text-sidebar-accent-foreground"
+                  title="New Project"
+                >
+                  <FilePlus2 className="w-4 h-4" />
+                </Button>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon"
+                  onClick={handleSaveProject}
+                  disabled={!selectedChapter}
+                  className="h-8 w-8 hover:bg-sidebar-accent hover:text-sidebar-accent-foreground"
+                  title={currentProject ? "Save Project" : "Save Project As…"}
+                >
+                  <Save className="w-4 h-4" />
+                </Button>
+              </>
+            )}
           </SidebarHeader>
 
-          <SidebarContent className="flex-1 min-h-0 shrink-0">
-            <ScrollArea className="h-full p-2 space-y-1">
-              <SidebarMenu>
-                {tree.map((item) => (
-                  <TreeItemNode
-                    key={item.path}
-                    item={item}
-                    expanded={expanded}
-                    onToggleFolder={onToggleFolder}
-                    onSelectChapter={handleChapterChange}
-                  />
-                ))}
-              </SidebarMenu>
-            </ScrollArea>
-          </SidebarContent>
+          <ContextMenu open={contextMenuOpen} onOpenChange={setContextMenuOpen}>
+            <ContextMenuTrigger asChild>
+              <SidebarContent
+                className="flex-1 min-h-0 shrink-0 group-data-[collapsible=icon]:hidden"
+                onContextMenuCapture={() => setContextTarget(null)}
+              >
+                <ScrollArea className="h-full p-2 space-y-1">
+                  <SidebarMenu>
+                    {tree.map((item) => (
+                      <TreeItemNode
+                        key={item.path}
+                        item={item}
+                        expanded={expanded}
+                        onToggleFolder={onToggleFolder}
+                        onSelectChapter={handleChapterChange}
+                        onContextTarget={setContextTarget}
+                      />
+                    ))}
+                  </SidebarMenu>
+                </ScrollArea>
+              </SidebarContent>
+            </ContextMenuTrigger>
+            <ContextMenuContent>
+              <ContextMenuItem
+                onSelect={() => {
+                  openNewFileDialog(
+                    !contextTarget
+                      ? ""
+                      : contextTarget.kind === "folder"
+                        ? contextTarget.path
+                        : parentPathOf(contextTarget.path)
+                  );
+                }}
+              >
+                <FilePlus2 className="mr-2 h-4 w-4" />
+                New File
+              </ContextMenuItem>
+              <ContextMenuItem
+                disabled={contextTarget?.kind !== "file"}
+                onSelect={() => {
+                  if (contextTarget?.kind === "file") {
+                    openRenameDialog(contextTarget.path);
+                  }
+                }}
+              >
+                <Pencil className="mr-2 h-4 w-4" />
+                Rename
+              </ContextMenuItem>
+              <ContextMenuItem
+                disabled={contextTarget?.kind !== "file"}
+                onSelect={() => {
+                  if (contextTarget?.kind === "file") {
+                    setDeleteTarget(contextTarget.path);
+                  }
+                }}
+              >
+                <Trash2 className="mr-2 h-4 w-4" />
+                Delete
+              </ContextMenuItem>
+            </ContextMenuContent>
+          </ContextMenu>
 
           {recentProjects.length > 0 && (
             <>
               {/* Drag to resize the Recent Projects pane */}
               <div
-                className="h-1 shrink-0 cursor-ns-resize bg-border hover:bg-primary/50"
+                className="h-1 shrink-0 cursor-ns-resize bg-border hover:bg-primary/50 group-data-[collapsible=icon]:hidden"
                 onMouseDown={(e) => {
                   e.preventDefault();
                   setIsResizingRecent(true);
@@ -433,7 +710,7 @@ function App() {
                 title="Drag to resize Recent Projects"
               />
               <div
-                className="flex min-h-0 shrink-0 flex-col"
+                className="flex min-h-0 shrink-0 flex-col group-data-[collapsible=icon]:hidden"
                 style={{ height: `${recentHeightPercent}%` }}
               >
                 <h3 className="px-3 pt-3 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
@@ -467,15 +744,18 @@ function App() {
             </>
           )}
         </Sidebar>
+        </div>
 
-        {/* Resize handle */}
-        <div
-          className="w-1 cursor-ew-resize bg-border hover:bg-primary/50 shrink-0"
-          onMouseDown={(e) => {
-            e.preventDefault();
-            setIsResizing(true);
-          }}
-        />
+        {/* Resize handle (hidden when collapsed or on mobile, where the sidebar is a sheet) */}
+        {sidebarOpen && (
+          <div
+            className="hidden w-1 cursor-ew-resize bg-border hover:bg-primary/50 shrink-0 md:block"
+            onMouseDown={(e) => {
+              e.preventDefault();
+              setIsResizing(true);
+            }}
+          />
+        )}
 
         {/* Editor takes the remaining space */}
         <SidebarInset className="flex flex-col min-w-0 flex-1">
@@ -500,6 +780,85 @@ function App() {
         </SidebarInset>
       </div>
     </SidebarProvider>
+
+    <Dialog
+      open={fileDialog !== null}
+      onOpenChange={(open) => {
+        if (!open) {
+          setFileDialog(null);
+          setFileDialogError(null);
+        }
+      }}
+    >
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>
+            {fileDialog?.mode === "rename" ? "Rename File" : "New File"}
+          </DialogTitle>
+        </DialogHeader>
+        <div className="space-y-2">
+          <Input
+            autoFocus
+            value={fileDialog?.value ?? ""}
+            placeholder="name.txt"
+            onChange={(e) => {
+              if (fileDialog) {
+                setFileDialog({ ...fileDialog, value: e.target.value });
+              }
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") void submitFileDialog();
+            }}
+          />
+          {fileDialog?.mode === "create" && fileDialog.parent && (
+            <p className="text-xs text-muted-foreground">
+              Inside folder: {fileDialog.parent}
+            </p>
+          )}
+          {fileDialogError && (
+            <p className="text-sm text-destructive">{fileDialogError}</p>
+          )}
+        </div>
+        <DialogFooter>
+          <Button
+            type="button"
+            variant="outline"
+            onClick={() => {
+              setFileDialog(null);
+              setFileDialogError(null);
+            }}
+          >
+            Cancel
+          </Button>
+          <Button type="button" onClick={() => void submitFileDialog()}>
+            {fileDialog?.mode === "rename" ? "Rename" : "Create"}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+
+    <AlertDialog
+      open={deleteTarget !== null}
+      onOpenChange={(open) => {
+        if (!open) setDeleteTarget(null);
+      }}
+    >
+      <AlertDialogContent>
+        <AlertDialogHeader>
+          <AlertDialogTitle>Delete file?</AlertDialogTitle>
+          <AlertDialogDescription>
+            Delete {deleteTarget} from this project? This cannot be undone.
+          </AlertDialogDescription>
+        </AlertDialogHeader>
+        <AlertDialogFooter>
+          <AlertDialogCancel>Cancel</AlertDialogCancel>
+          <AlertDialogAction onClick={() => void confirmDeleteFile()}>
+            Delete
+          </AlertDialogAction>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
+    </>
   );
 }
 

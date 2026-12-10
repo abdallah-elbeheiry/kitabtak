@@ -1,11 +1,12 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
-import { ChevronDown, ChevronRight, FolderOpen, Save, Upload } from "lucide-react";
+import { ChevronDown, ChevronRight, Save, Upload } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import {
+  Sidebar,
   SidebarContent,
   SidebarFooter,
   SidebarHeader,
@@ -125,7 +126,7 @@ function App() {
   const [currentProject, setCurrentProject] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
-  const [sidebarWidth, setSidebarWidth] = useState(25);
+  const [sidebarWidthPercent, setSidebarWidthPercent] = useState(28); // 28%
   const [isResizing, setIsResizing] = useState(false);
 
   const onToggleFolder = (path: string) => {
@@ -233,20 +234,6 @@ function App() {
     }
   };
 
-  const handleChooseFolder = async () => {
-    if (!isTauri) {
-      setErrorState(new Error("Tauri is not available. Run with `tauri dev`."));
-      return;
-    }
-    try {
-      const selected = await open({ directory: true });
-      if (!selected || typeof selected !== "string" || selected.length === 0) return;
-      await handleSetProject(selected);
-    } catch (err) {
-      setErrorState(err);
-    }
-  };
-
   const handleImportFolder = async () => {
     if (!isTauri) {
       setErrorState(new Error("Tauri is not available. Run with `tauri dev`."));
@@ -266,35 +253,26 @@ function App() {
   };
 
   return (
-    <SidebarProvider>
+    <SidebarProvider
+      style={
+        {
+          "--sidebar-width": `${sidebarWidthPercent}%`,
+        } as CSSProperties
+      }
+    >
       <div
         className="flex h-screen w-full"
         onMouseMove={(e) => {
           if (!isResizing) return;
-          setSidebarWidth((prev) =>
-            Math.min(Math.max(prev + (e.movementX / window.innerWidth) * 100, 15), 50)
-          );
+          const newPercent = (e.clientX / window.innerWidth) * 100;
+          setSidebarWidthPercent(Math.min(Math.max(newPercent, 15), 45));
         }}
         onMouseUp={() => setIsResizing(false)}
         onMouseLeave={() => setIsResizing(false)}
       >
-        {/* Resizable sidebar (percentage of screen width) */}
-        <div
-          className="h-full shrink-0 overflow-hidden flex flex-col bg-sidebar text-sidebar-foreground border-r border-border"
-          style={{ width: `${sidebarWidth}%` }}
-        >
+        <Sidebar collapsible="none" className="shrink-0 border-r border-sidebar-border">
           <SidebarHeader className="px-2 flex items-center gap-2 shrink-0">
             <span className="font-semibold text-sidebar-foreground">Chapters</span>
-            <Button
-              type="button"
-              variant="default"
-              size="icon"
-              onClick={handleChooseFolder}
-              className="w-8 h-8"
-              title="Choose project folder"
-            >
-              <FolderOpen className="w-3 h-3" />
-            </Button>
           </SidebarHeader>
 
           <SidebarContent className="flex-1 min-h-0 shrink-0">
@@ -366,12 +344,15 @@ function App() {
               </div>
             )}
           </SidebarFooter>
-        </div>
+        </Sidebar>
 
-        {/* Drag resize handle */}
+        {/* Resize handle */}
         <div
           className="w-1 cursor-ew-resize bg-border hover:bg-primary/50 shrink-0"
-          onMouseDown={() => setIsResizing(true)}
+          onMouseDown={(e) => {
+            e.preventDefault();
+            setIsResizing(true);
+          }}
         />
 
         {/* Editor takes the remaining space */}

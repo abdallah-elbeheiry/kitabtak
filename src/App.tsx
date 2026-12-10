@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
+import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { open } from "@tauri-apps/plugin-dialog";
-import { ChevronDown, ChevronRight, FilePlus2, FolderOpen } from "lucide-react";
+import { open, save } from "@tauri-apps/plugin-dialog";
+import { ChevronDown, ChevronRight, FilePlus2, FolderOpen, Save } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { ScrollArea } from "@/components/ui/scroll-area";
@@ -37,6 +37,44 @@ type TreeItem = {
   kind: "file" | "folder";
   children?: TreeItem[];
 };
+
+type KitabFile = {
+  path: string;
+  content: string;
+};
+
+function buildTreeFromPaths(paths: string[]): TreeItem[] {
+  const root: TreeItem[] = [];
+  const insert = (items: TreeItem[], prefix: string, segments: string[]) => {
+    const name = segments[0];
+    const path = prefix ? `${prefix}/${name}` : name;
+    if (segments.length === 1) {
+      if (!items.some((i) => i.path === path)) {
+        items.push({ name, path, kind: "file" });
+      }
+      return;
+    }
+    let folder = items.find((i) => i.kind === "folder" && i.path === path);
+    if (!folder) {
+      folder = { name, path, kind: "folder", children: [] };
+      items.push(folder);
+    }
+    folder.children = folder.children ?? [];
+    insert(folder.children, path, segments.slice(1));
+  };
+  for (const p of paths) {
+    const segments = p.split("/").filter(Boolean);
+    if (segments.length > 0) insert(root, "", segments);
+  }
+  const sortItems = (items: TreeItem[]) => {
+    items.sort((a, b) => a.name.localeCompare(b.name));
+    items.forEach((i) => {
+      if (i.children) sortItems(i.children);
+    });
+  };
+  sortItems(root);
+  return root;
+}
 
 function findFirstFile(items: TreeItem[]): string | null {
   for (const item of items) {
@@ -146,44 +184,40 @@ function App() {
     }, 5000);
   };
 
-  const reloadProject = useCallback(async () => {
-    try {
-      await safeInvoke<void>("init_project");
-      const json = await safeInvoke<string>("list_chapters");
-      const parsed: TreeItem[] = JSON.parse(json);
-      setTree(parsed);
-      const recents = await safeInvoke<string[]>("get_recent_projects");
-      setRecentProjects(recents);
-      const proj = await safeInvoke<string>("get_current_project_cmd");
-      setCurrentProject(proj);
-      const firstFile = findFirstFile(parsed);
-      if (firstFile) {
-        setSelectedChapter(firstFile);
-        const text = await safeInvoke<string>("read_chapter", { path: firstFile });
-        setChapterText(text);
-      } else {
-        setSelectedChapter(null);
-        setChapterText("");
-      }
-    } catch (err) {
-      setErrorState(err);
-    }
-  }, []);
+  const loadProjectFiles = (files: KitabFile[], projectPath: string | null) => {
+    const tree = buildTreeFromPaths(files.map((f) => f.path));
+    setTree(tree);
+    setExpanded(new Set());
+    const firstFile = findFirstFile(tree);
+    setSelectedChapter(firstFile);
+    setChapterText(
+      firstFile ? (files.find((f) => f.path === firstFile)?.content ?? "") : ""
+    );
+    setCurrentProject(projectPath);
+  };
+
+  const refreshRecents = async () => {
+    const recents = await safeInvoke<string[]>("get_recent_projects");
+    setRecentProjects(
+      recents.filter((p) => p.toLowerCase().endsWith(".kitab"))
+    );
+  };
 
   useEffect(() => {
-    let mounted = true;
     const load = async () => {
-      await reloadProject();
-      if (!mounted) return;
+      try {
+        await refreshRecents();
+      } catch {
+        // No project is loaded on startup; recents are best-effort.
+      }
     };
     load();
     return () => {
-      mounted = false;
       if (saveTimeout.current) {
         clearTimeout(saveTimeout.current);
       }
     };
-  }, [reloadProject]);
+  }, []);
 
   useEffect(() => {
     if (!selectedChapter) return;
@@ -210,16 +244,6 @@ function App() {
     };
   }, [chapterText, selectedChapter]);
 
-  const handleChapterChange = async (path: string) => {
-    setSelectedChapter(path);
-    try {
-      const text = await safeInvoke<string>("read_chapter", { path });
-      setChapterText(text);
-    } catch (err) {
-      setErrorState(err);
-    }
-  };
-
   const flushPendingSave = async () => {
     if (!selectedChapter) return;
     if (saveTimeout.current) {
@@ -232,31 +256,42 @@ function App() {
     });
   };
 
-  const handleSetProject = async (path: string) => {
+  const handleChapterChange = async (path: string) => {
+    if (path === selectedChapter) return;
     try {
       await flushPendingSave();
-      await safeInvoke<void>("set_project", { path });
-      await reloadProject();
+      setSelectedChapter(path);
+      const text = await safeInvoke<string>("read_chapter", { path });
+      setChapterText(text);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      setErrorState(msg);
-      setTree([]);
-      setSelectedChapter(null);
-      setChapterText("");
-      setCurrentProject(null);
-      setError(null);
+      setErrorState(err);
     }
   };
 
-  const handleOpenFolder = async () => {
+  const handleOpenProjectPath = async (path: string) => {
+    try {
+      await flushPendingSave();
+      const files = await safeInvoke<KitabFile[]>("open_kitab", { path });
+      loadProjectFiles(files, path);
+      await refreshRecents();
+      setError(null);
+    } catch (err) {
+      setErrorState(err);
+    }
+  };
+
+  const handleOpenProject = async () => {
     if (!isTauri) {
       setErrorState(new Error("Tauri is not available. Run with `tauri dev`."));
       return;
     }
     try {
-      const selected = await open({ directory: true });
+      const selected = await open({
+        multiple: false,
+        filters: [{ name: "Kitab", extensions: ["kitab"] }],
+      });
       if (!selected || typeof selected !== "string" || selected.length === 0) return;
-      await handleSetProject(selected);
+      await handleOpenProjectPath(selected);
     } catch (err) {
       setErrorState(err);
     }
@@ -269,18 +304,35 @@ function App() {
     }
     try {
       await flushPendingSave();
-      const selected = await open({ directory: true });
-      if (!selected || typeof selected !== "string" || selected.length === 0) return;
-      await safeInvoke<void>("create_project", {
-        dest: selected,
-        files: [["chapter-1.txt", ""]],
-      });
-      setTree([{ name: "chapter-1.txt", path: "chapter-1.txt", kind: "file" }]);
-      setSelectedChapter("chapter-1.txt");
-      setChapterText("");
-      setExpanded(new Set());
-      setCurrentProject(selected);
-      setRecentProjects(await safeInvoke<string[]>("get_recent_projects"));
+      const files = await safeInvoke<KitabFile[]>("create_kitab");
+      loadProjectFiles(files, null);
+      setError(null);
+    } catch (err) {
+      setErrorState(err);
+    }
+  };
+
+  const handleSaveProject = async () => {
+    if (!isTauri) {
+      setErrorState(new Error("Tauri is not available. Run with `tauri dev`."));
+      return;
+    }
+    try {
+      await flushPendingSave();
+      let dest = currentProject;
+      if (!dest) {
+        const selected = await save({
+          defaultPath: "project.kitab",
+          filters: [{ name: "Kitab", extensions: ["kitab"] }],
+        });
+        if (!selected || typeof selected !== "string" || selected.length === 0) return;
+        dest = selected.toLowerCase().endsWith(".kitab")
+          ? selected
+          : `${selected}.kitab`;
+      }
+      await safeInvoke<void>("save_kitab", { path: dest });
+      setCurrentProject(dest);
+      await refreshRecents();
       setError(null);
     } catch (err) {
       setErrorState(err);
@@ -324,9 +376,9 @@ function App() {
               type="button"
               variant="ghost"
               size="icon"
-              onClick={handleOpenFolder}
+              onClick={handleOpenProject}
               className="h-8 w-8 hover:bg-sidebar-accent hover:text-sidebar-accent-foreground"
-              title="Open Folder"
+              title="Open Project"
             >
               <FolderOpen className="w-4 h-4" />
             </Button>
@@ -339,6 +391,17 @@ function App() {
               title="New Project"
             >
               <FilePlus2 className="w-4 h-4" />
+            </Button>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              onClick={handleSaveProject}
+              disabled={!selectedChapter}
+              className="h-8 w-8 hover:bg-sidebar-accent hover:text-sidebar-accent-foreground"
+              title={currentProject ? "Save Project" : "Save Project As…"}
+            >
+              <Save className="w-4 h-4" />
             </Button>
           </SidebarHeader>
 
@@ -386,7 +449,7 @@ function App() {
                           key={project}
                           variant={isCurrent ? "default" : "outline"}
                           size="sm"
-                          onClick={() => handleSetProject(project)}
+                          onClick={() => handleOpenProjectPath(project)}
                           className={cn(
                             "w-full justify-start text-xs px-2 truncate",
                             isCurrent
